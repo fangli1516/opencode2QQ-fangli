@@ -18,6 +18,7 @@ import {
   type CommandContext,
   type PendingSelection,
 } from "./commands/index.js"
+import { loadVoiceConfig, silkToWav, transcribe, synthesize, wavToSilk, uploadVoiceAndSend, mp3ToWav, getAudioDuration } from "../.agents/skills/qq-voice/src/index.js"
 
 const RESPONSE_TIMEOUT_MS = 5 * 60 * 1000
 const INTERIM_REPLY_MS = 4 * 60 * 1000
@@ -51,7 +52,29 @@ export function createBridge(
       }
 
       const content = ctx.content.trim()
-      if (!content) {
+      if (!content && !hasVoiceAttachment(ctx)) {
+        return
+      }
+
+      // Voice message → STT → text
+      let inputText = content
+      let isVoiceInput = false
+      const voiceConfig = loadVoiceConfig()
+      if (!content && hasVoiceAttachment(ctx) && voiceConfig.enabled) {
+        try {
+          inputText = await processVoiceMessage(ctx, voiceConfig)
+          isVoiceInput = true
+          console.log(`[bridge] STT result: "${inputText.slice(0, 100)}"`)
+        } catch (err) {
+          await sendReply(ctx, `语音识别失败：${toErrorMessage(err)}`)
+          return
+        }
+      } else if (!content && hasVoiceAttachment(ctx) && !voiceConfig.enabled) {
+        await sendReply(ctx, "语音功能未启用，请配置 QQ_VOICE_ENABLED=true 和阿里云密钥")
+        return
+      }
+
+      if (!inputText.trim()) {
         return
       }
 
@@ -60,7 +83,7 @@ export function createBridge(
         await sendReply(ctx, buildHelpText())
       }
 
-      if (isCommand(content)) {
+      if (isCommand(inputText)) {
         const reply = await handleCommand(ctx, commandContext)
         await sendReply(ctx, reply)
         return
@@ -94,7 +117,7 @@ export function createBridge(
         const replyText = await waitForSessionReply(router, session.sessionId, ctx, config, () => {
           void promptAsync(client, {
             sessionId: session.sessionId,
-            text: content,
+            text: inputText,
             model: model.providerId && model.modelId
               ? { providerID: model.providerId, modelID: model.modelId }
               : undefined,
@@ -103,7 +126,18 @@ export function createBridge(
         })
 
         if (replyText.trim()) {
-          await sendReply(ctx, replyText)
+          const shouldReplyVoice = isVoiceInput && voiceConfig.enabled && voiceConfig.replyMode !== "text"
+            || voiceConfig.replyMode === "voice"
+          if (shouldReplyVoice) {
+            try {
+              await sendVoiceReply(ctx, replyText, voiceConfig, config)
+            } catch (err) {
+              console.error(`[bridge] voice reply failed, falling back to text:`, err)
+              await sendReply(ctx, replyText)
+            }
+          } else {
+            await sendReply(ctx, replyText)
+          }
         }
       } catch (error) {
         await sendReply(ctx, `处理失败：${toErrorMessage(error)}`)
@@ -259,4 +293,72 @@ function toErrorMessage(error: unknown): string {
     try { return JSON.stringify(error) } catch { return String(error) }
   }
   return String(error)
+}
+
+function hasVoiceAttachment(ctx: MessageContext): boolean {
+  const raw = ctx.rawEvent
+  if (!raw) return false
+  const attachments = (raw as Record<string, unknown>).attachments
+  if (!Array.isArray(attachments)) return false
+  return attachments.some((a: Record<string, unknown>) =>
+    a.content_type === "voice" || a.content_type === "audio" || String(a.filename ?? "").endsWith(".silk")
+  )
+}
+
+async function processVoiceMessage(ctx: MessageContext, voiceConfig: ReturnType<typeof loadVoiceConfig>): Promise<string> {
+  const raw = ctx.rawEvent as Record<string, unknown> | undefined
+  if (!raw) throw new Error("no raw event data")
+
+  const attachments = raw.attachments as Array<Record<string, unknown>> | undefined
+  if (!attachments || attachments.length === 0) throw new Error("no attachments")
+
+  const voiceAttachment = attachments.find((a: Record<string, unknown>) =>
+    a.content_type === "voice" || a.content_type === "audio"
+  )
+  if (!voiceAttachment) throw new Error("no voice attachment")
+
+  const voiceUrl = voiceAttachment.url as string | undefined
+  if (!voiceUrl) throw new Error("no voice URL")
+
+  // Download SILK audio
+  const silkResp = await fetch(voiceUrl)
+  if (!silkResp.ok) throw new Error(`download voice failed: ${silkResp.status}`)
+  const silkBuffer = Buffer.from(await silkResp.arrayBuffer())
+
+  // SILK → WAV
+  const wavBuffer = await silkToWav(silkBuffer)
+
+  // STT
+  const sttResult = await transcribe(wavBuffer, voiceConfig)
+  return sttResult.text
+}
+
+async function sendVoiceReply(
+  ctx: MessageContext,
+  text: string,
+  voiceConfig: ReturnType<typeof loadVoiceConfig>,
+  config: Config,
+): Promise<void> {
+  // Truncate text for TTS length limit
+  const ttsText = text.length > 500 ? text.slice(0, 500) + "..." : text
+
+  // TTS → MP3/WAV
+  const audioBuffer = await synthesize(ttsText, voiceConfig)
+
+  // Convert to WAV if MP3
+  const wavBuffer = audioBuffer[0] === 0x52 && audioBuffer[1] === 0x49
+    ? audioBuffer
+    : await mp3ToWav(audioBuffer)
+
+  // Check duration
+  const duration = await getAudioDuration(wavBuffer, "wav")
+  if (duration > voiceConfig.maxLength) {
+    throw new Error(`TTS audio too long (${Math.round(duration)}s > ${voiceConfig.maxLength}s)`)
+  }
+
+  // WAV → SILK
+  const silkBuffer = await wavToSilk(wavBuffer)
+
+  // Upload & send via QQ Rich Media
+  await uploadVoiceAndSend(ctx, silkBuffer, config.qq.appId, config.qq.clientSecret)
 }

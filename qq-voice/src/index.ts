@@ -1,0 +1,6 @@
+export { loadVoiceConfig, type VoiceConfig } from "./voice/config.js"
+export { silkToWav, wavToSilk, mp3ToWav } from "./voice/codec.js"
+export { transcribe, type STTResult } from "./voice/stt.js"
+export { synthesize } from "./voice/tts.js"
+export { convertAudio, getAudioDuration } from "./voice/ffmpeg.js"
+export { uploadVoiceAndSend } from "./voice/qq-media.js"
